@@ -306,8 +306,6 @@ class PanelManager:
                 self._refresh_task = asyncio.create_task(self._refresh_loop())
 
                 # ── Boucle principale : traite les événements pyrisco ──────
-                WATCHDOG_TIMEOUT = 300   # 5 min sans aucun message = connexion morte
-                last_activity = asyncio.get_event_loop().time()
                 while self._running:
                     try:
                         # La queue est sur _rs (RiscoSocket), pas sur RiscoLocal
@@ -315,15 +313,7 @@ class PanelManager:
                         if queue is None:
                             await asyncio.sleep(5)
                             continue
-                        try:
-                            event = await asyncio.wait_for(queue.get(), timeout=30)
-                        except asyncio.TimeoutError:
-                            # Vérifier le watchdog : si rien depuis WATCHDOG_TIMEOUT, reconnexion
-                            idle = asyncio.get_event_loop().time() - last_activity
-                            if idle > WATCHDOG_TIMEOUT:
-                                raise ConnectionError(f"Watchdog : aucune activité depuis {int(idle)}s, reconnexion forcée")
-                            continue
-                        last_activity = asyncio.get_event_loop().time()
+                        event = await asyncio.wait_for(queue.get(), timeout=5)
                         if isinstance(event, Exception):
                             raise event
                         logger.debug(f"[Panel {self.id}] Event queue : {event}")
@@ -334,7 +324,7 @@ class PanelManager:
                             elif event.startswith('PSTT'):
                                 await self._handle_pstt(event)
                     except asyncio.TimeoutError:
-                        pass   # géré dans le bloc interne
+                        pass   # normal, on reboucle
 
             except asyncio.CancelledError:
                 break
@@ -353,7 +343,6 @@ class PanelManager:
 
     async def _refresh_loop(self):
         """Rafraîchit l'état des partitions toutes les REFRESH_INTERVAL secondes."""
-        consecutive_errors = 0
         while self._running:
             await asyncio.sleep(self.REFRESH_INTERVAL)
             if not self._risco:
@@ -362,14 +351,8 @@ class PanelManager:
                 for p_id, partition in self._risco.partitions.items():
                     send_partition(self.id, p_id, partition)
                 logger.debug(f"[Panel {self.id}] Rafraîchissement partitions OK")
-                consecutive_errors = 0
             except Exception as e:
-                consecutive_errors += 1
-                logger.warning(f"[Panel {self.id}] Erreur rafraîchissement partitions ({consecutive_errors}) : {e}")
-                # Après 3 erreurs consécutives, la connexion est probablement morte
-                if consecutive_errors >= 3:
-                    logger.error(f"[Panel {self.id}] Trop d'erreurs de rafraîchissement, reconnexion forcée")
-                    raise ConnectionError("Rafraîchissement échoué 3 fois de suite")
+                logger.warning(f"[Panel {self.id}] Erreur rafraîchissement partitions : {e}")
 
     async def _cancel_refresh(self):
         if self._refresh_task:
