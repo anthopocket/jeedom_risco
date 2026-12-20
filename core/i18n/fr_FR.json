@@ -27,6 +27,7 @@
     "Dépendances Python non installées (venv absent). Cliquez sur \"Relancer\" dans la section Dépendances.": "Dépendances Python non installées (venv absent). Cliquez sur \"Relancer\" dans la section Dépendances.",
     "Aucun équipement Risco actif avec une adresse IP configurée.": "Aucun équipement Risco actif avec une adresse IP configurée.",
     "Le démon ne peut pas démarrer : ": "Le démon ne peut pas démarrer : ",
-    "Démon non démarré après 20 secondes. Vérifiez le log risco.": "Démon non démarré après 20 secondes. Vérifiez le log risco."
+    "Démon non démarré après 20 secondes. Vérifiez le log risco.": "Démon non démarré après 20 secondes. Vérifiez le log risco.",
+    "Derniers événements": "Derniers événements"
   }
 }

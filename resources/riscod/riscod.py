@@ -228,18 +228,30 @@ class PanelManager:
                         logger.info(f"[Panel {self.id}] Connecté avec delay={comm_delay}")
                         connected = True
                     except Exception as conn_err:
+                        logger.warning(f"[Panel {self.id}] Echec connexion delay={comm_delay}: {type(conn_err).__name__}: {conn_err}")
                         self._remove_handlers.clear()
+                        if self._risco:
+                            try:
+                                await self._risco.disconnect()
+                            except Exception:
+                                pass
+                            self._risco = None
                         if comm_delay >= MAX_DELAY:
                             # Tous les delays ont echoue — pause longue puis on repart de delay=1
-                            logger.warning(f"[Panel {self.id}] Tous les delays ont echoue, pause 90s avant retry...")
-                            await asyncio.sleep(90)
+                            cycle_count = getattr(self, '_cycle_count', 0) + 1
+                            self._cycle_count = cycle_count
+                            # Pause progressive : 3min, 5min, 10min... max 15min
+                            pause = min(900, 180 * (2 ** (cycle_count - 1)))
+                            logger.warning(f"[Panel {self.id}] Tous les delays ont echoue (cycle {cycle_count}), pause {pause}s avant retry...")
+                            await asyncio.sleep(pause)
                             comm_delay = self.communication_delay
                             continue
                         logger.warning(f"[Panel {self.id}] Echec delay={comm_delay}, retry delay={comm_delay+1}...")
                         comm_delay += 1
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(5)
 
                 self._retry_count = 0  # Reset compteur reconnexion
+                self._cycle_count = 0  # Reset compteur cycles delay
                 send_callback({'type': 'connexion', 'eqLogic_id': self.id, 'connected': 1})
                 logger.info(f"[Panel {self.id}] Connecté. Partitions={list(self._risco.partitions.keys())} Zones={list(self._risco.zones.keys())[:5]}")
 
@@ -306,8 +318,6 @@ class PanelManager:
                 self._refresh_task = asyncio.create_task(self._refresh_loop())
 
                 # ── Boucle principale : traite les événements pyrisco ──────
-                WATCHDOG_TIMEOUT = 300   # 5 min sans aucun message = connexion morte
-                last_activity = asyncio.get_event_loop().time()
                 while self._running:
                     try:
                         # La queue est sur _rs (RiscoSocket), pas sur RiscoLocal
@@ -315,15 +325,7 @@ class PanelManager:
                         if queue is None:
                             await asyncio.sleep(5)
                             continue
-                        try:
-                            event = await asyncio.wait_for(queue.get(), timeout=30)
-                        except asyncio.TimeoutError:
-                            # Vérifier le watchdog : si rien depuis WATCHDOG_TIMEOUT, reconnexion
-                            idle = asyncio.get_event_loop().time() - last_activity
-                            if idle > WATCHDOG_TIMEOUT:
-                                raise ConnectionError(f"Watchdog : aucune activité depuis {int(idle)}s, reconnexion forcée")
-                            continue
-                        last_activity = asyncio.get_event_loop().time()
+                        event = await asyncio.wait_for(queue.get(), timeout=5)
                         if isinstance(event, Exception):
                             raise event
                         logger.debug(f"[Panel {self.id}] Event queue : {event}")
@@ -334,7 +336,7 @@ class PanelManager:
                             elif event.startswith('PSTT'):
                                 await self._handle_pstt(event)
                     except asyncio.TimeoutError:
-                        pass   # géré dans le bloc interne
+                        pass   # normal, on reboucle
 
             except asyncio.CancelledError:
                 break
@@ -342,9 +344,21 @@ class PanelManager:
                 logger.error(f"[Panel {self.id}] Erreur connexion : {e}\n{traceback.format_exc()}")
                 send_callback({'type': 'connexion', 'eqLogic_id': self.id, 'connected': 0})
                 await self._cancel_refresh()
+                # Nettoyage complet avant reconnexion (comme un redémarrage du démon)
+                for remove in self._remove_handlers:
+                    try:
+                        remove()
+                    except Exception:
+                        pass
+                self._remove_handlers.clear()
+                if self._risco:
+                    try:
+                        await self._risco.disconnect()
+                    except Exception:
+                        pass
+                    self._risco = None
                 if self._running:
-                    # Reconnexion progressive rapide : 10s, 20s, 30s, 60s, 60s...
-                    # La centrale libère le port TCP en ~10s, inutile d'attendre 60s
+                    # Attendre que la centrale libère le port TCP (~10s)
                     retry_count = getattr(self, '_retry_count', 0)
                     self._retry_count = retry_count + 1
                     retry_delay = min(60, 10 * (retry_count + 1))
@@ -353,7 +367,6 @@ class PanelManager:
 
     async def _refresh_loop(self):
         """Rafraîchit l'état des partitions toutes les REFRESH_INTERVAL secondes."""
-        consecutive_errors = 0
         while self._running:
             await asyncio.sleep(self.REFRESH_INTERVAL)
             if not self._risco:
@@ -362,14 +375,8 @@ class PanelManager:
                 for p_id, partition in self._risco.partitions.items():
                     send_partition(self.id, p_id, partition)
                 logger.debug(f"[Panel {self.id}] Rafraîchissement partitions OK")
-                consecutive_errors = 0
             except Exception as e:
-                consecutive_errors += 1
-                logger.warning(f"[Panel {self.id}] Erreur rafraîchissement partitions ({consecutive_errors}) : {e}")
-                # Après 3 erreurs consécutives, la connexion est probablement morte
-                if consecutive_errors >= 3:
-                    logger.error(f"[Panel {self.id}] Trop d'erreurs de rafraîchissement, reconnexion forcée")
-                    raise ConnectionError("Rafraîchissement échoué 3 fois de suite")
+                logger.warning(f"[Panel {self.id}] Erreur rafraîchissement partitions : {e}")
 
     async def _cancel_refresh(self):
         if self._refresh_task:
